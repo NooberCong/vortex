@@ -1,7 +1,7 @@
 /**
  * Fetches the `ffmpeg` sidecar — the muxer (04 §mux).
  *
- *   node scripts/ffmpeg.mjs [--target <triple>] [--line n9.0|master] [--force]
+ *   node scripts/ffmpeg.mjs [--target <triple>] [--line n9.1|master] [--force]
  *
  * Vortex asks ffmpeg for exactly one thing: `-c copy` into MP4 or Matroska. It never
  * transcodes. But a separated video and audio track is not a file anybody can play, and
@@ -16,8 +16,9 @@
  * - **Static, not `-shared`.** A shared build is a small `ffmpeg.exe` beside forty DLLs.
  *   Tauri's `externalBin` stages one file per entry, and `Ffmpeg::find` looks for one file
  *   beside the daemon; a loose DLL set would be a new kind of thing for both to understand.
- * - **A release line, not master.** `n9.0` is a maintenance branch. `--line master` exists
- *   for when a fix has landed and not yet shipped.
+ * - **A release line, not master.** `n9.1` is a maintenance branch, and BtbN drops a line
+ *   from `latest` when the next point release lands (n9.0 went that way), so this has to
+ *   move with it. `--line master` exists for when a fix has landed and not yet shipped.
  *
  * **macOS is not covered and the failure is loud.** BtbN publishes Windows and Linux only,
  * and the macOS builds that exist elsewhere are either unsigned with no published hash or
@@ -151,7 +152,7 @@ function readFromTarXz(archivePath, matches) {
 /** What the last successful run produced, so a 150 MB download is not repeated. */
 const receiptFor = (out, target) => join(out, `.ffmpeg-${target}.json`);
 
-export async function fetchFfmpeg({ target, line = "n9.0", force = false, profile = "release" }) {
+export async function fetchFfmpeg({ target, line = "n9.1", force = false, profile = "release" }) {
   const windows = target.includes("windows");
   const extension = windows ? ".exe" : "";
   const out = join(ROOT, "apps", "desktop", "src-tauri", "binaries");
@@ -232,7 +233,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { hostTriple } = await import("./sidecars.mjs");
   await fetchFfmpeg({
     target: at("--target") ?? hostTriple(),
-    line: at("--line") ?? "n9.0",
+    line: at("--line") ?? "n9.1",
     force: args.includes("--force"),
     profile: args.includes("--debug") ? "debug" : "release",
   });
