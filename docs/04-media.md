@@ -196,8 +196,8 @@ So two things travel with every extraction:
 
 | What | How | Why not the obvious way |
 | --- | --- | --- |
-| The page's session | A Netscape cookie jar in system temp, `--cookies`, deleted when the child exits. Only what the browser would send to that page's host, **one line per cookie** under a single domain — a `www.`/`m.` host is widened by rewriting that prefix away, never by writing a second copy. | `--add-header Cookie:` puts the session in argv, which every process on the machine can read. `--cookies-from-browser` cannot work at all on Windows: Chrome 127+ encrypts its jar app-bound, and the database is locked while the browser runs. |
-| A JS runtime | `--js-runtimes`, resolved beside the daemon, then `VORTEX_JS_RUNTIME`, then `PATH`, over `deno`, `node`, `quickjs`. | yt-dlp only looks for `deno`. A machine with Node on it and nothing else silently takes the deprecated path, where the answer is a ladder quietly missing rungs rather than an error. |
+| The page's session | A Netscape cookie jar in system temp, `--cookies`, deleted when the child exits — and swept at daemon start when a killed child left one behind. Only what the browser would send to that page's host, **one line per cookie** under a single domain — a `www.`/`m.` host is widened by rewriting that prefix away, never by writing a second copy. | `--add-header Cookie:` puts the session in argv, which every process on the machine can read. `--cookies-from-browser` cannot work at all on Windows: Chrome 127+ encrypts its jar app-bound, and the database is locked while the browser runs. |
+| A JS runtime | `VORTEX_JS_RUNTIME` when it is set, and otherwise *every* one of `deno`, `node`, `quickjs` found beside the daemon or on `PATH` — each as its own `--js-runtimes`. | yt-dlp only looks for `deno`. A machine with Node on it and nothing else silently takes the deprecated path, where the answer is a ladder quietly missing rungs rather than an error. |
 
 `bun` is deliberately absent from that list even though yt-dlp accepts the word: every
 version after 1.3.14 is unsupported, so naming it would be choosing a runtime that is

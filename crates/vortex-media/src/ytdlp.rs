@@ -45,6 +45,25 @@ const FORWARDED: [&str; 2] = ["user-agent", "referer"];
 /// nothing at all, so the number only has to be in the future.
 const JAR_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
+/// The name of a jar, in the two halves [`CookieJar::write`] and [`sweep`] both need. They
+/// are constants so that renaming the file cannot quietly stop the sweep from finding it.
+const JAR_PREFIX: &str = "vortex-cookies-";
+const JAR_SUFFIX: &str = ".txt";
+
+/// How old an abandoned jar must be before a sweep will delete it. No extraction lasts an
+/// hour — [`EXTRACTION_TIMEOUT`] is two minutes — so anything older belongs to a run that
+/// is over, whatever the process that started it managed to do on its way out.
+const STALE_JAR: Duration = Duration::from_secs(60 * 60);
+
+/// How long an extraction may run before it is abandoned.
+///
+/// Generous rather than tight: yt-dlp is slow for honest reasons — a JavaScript challenge,
+/// a site answering in its own time — and cutting a working extraction short is a worse
+/// failure than waiting. It exists because the alternative is unbounded. A child wedged on
+/// the network never returns from `output()`, and what that leaves is not just a stuck job
+/// but a jar of the user's session cookies held open until the machine is rebooted.
+const EXTRACTION_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Debug, Clone)]
 pub struct YtDlp(PathBuf);
 
@@ -77,7 +96,8 @@ impl YtDlp {
 /// version after 1.3.14, so offering one would be choosing a runtime that is refused on
 /// arrival over one that works. QuickJS is what Vortex bundles — 2 MB against Deno's
 /// hundred-odd, for the same job — and a machine that already has Deno or Node gets the
-/// faster engine it already paid for.
+/// faster engine it already paid for: on a YouTube challenge QuickJS runs about nine
+/// times slower than V8, which is one core pinned for that much longer.
 const JS_RUNTIMES: [(&str, &str); 3] = [("deno", "deno"), ("node", "node"), ("quickjs", "qjs")];
 
 /// A JavaScript engine for the extractor to borrow.
@@ -97,29 +117,48 @@ pub struct JsRuntime {
 }
 
 impl JsRuntime {
-    /// Bundled beside the daemon first, then `VORTEX_JS_RUNTIME`, then `PATH` — the same
-    /// order as the extractor itself, for the same reason.
-    pub fn find() -> Option<Self> {
-        // The bundled one first, whichever it is, before anything the machine happens to
-        // have: it is the build whose version we know, and yt-dlp is slow to the point of
-        // minutes on a QuickJS older than 2025-04-26.
-        for (name, file) in JS_RUNTIMES {
-            if let Some(path) = beside_daemon(file) {
-                return Some(Self { name, path });
-            }
-        }
+    /// Every runtime on this machine, as arguments for yt-dlp's `--js-runtimes`.
+    ///
+    /// **All of them, not the best one.** The option can be given repeatedly, and yt-dlp
+    /// uses the highest-priority runtime that is *both enabled and available*. Handing it
+    /// the whole set therefore makes a runtime that is present but broken a fallback
+    /// rather than a failure: it reports that one unavailable and takes the next. Picking
+    /// a single one here would bet the extraction on our guess instead of its check.
+    ///
+    /// Each is looked for beside the daemon first and on `PATH` second. The bundled build
+    /// is the one whose version we know, and yt-dlp is slow to the point of minutes on a
+    /// QuickJS older than 2025-04-26 — but that is a reason to prefer *our* QuickJS over a
+    /// stale one, not to pass over a Deno or a Node the machine already has. Bundling
+    /// QuickJS used to do exactly that, because this searched every bundled name before it
+    /// looked at `PATH` at all: the 2 MB fallback beat the JIT that was already installed.
+    pub fn find_all() -> Vec<Self> {
+        // An explicit override is exclusive. Naming a runtime is asking for that runtime,
+        // and adding it to a list yt-dlp then re-sorts by its own priority would not be an
+        // override at all. It is also read *first*: behind the bundled sidecar, which is
+        // where it used to be, it could never fire on an installed build.
         if let Some(configured) = std::env::var_os("VORTEX_JS_RUNTIME").map(PathBuf::from) {
             // The name is how yt-dlp decides which dialect to speak, so a path whose
             // filename names none of them is not usable however real the binary is.
-            if let Some(name) = runtime_named(&configured) {
-                if configured.is_file() {
-                    return Some(Self { name, path: configured });
+            match runtime_named(&configured) {
+                Some(name) if configured.is_file() => {
+                    return vec![Self { name, path: configured }];
                 }
+                _ => tracing::warn!(
+                    path = %configured.display(),
+                    "VORTEX_JS_RUNTIME is not a file named for a runtime yt-dlp knows; ignored"
+                ),
             }
         }
+        Self::located(|file| beside_daemon(file).or_else(|| on_path(file)))
+    }
+
+    /// [`find_all`](Self::find_all) with the search for one name factored out, so the set
+    /// it builds can be asserted on without a filesystem to stage.
+    fn located(mut locate: impl FnMut(&str) -> Option<PathBuf>) -> Vec<Self> {
         JS_RUNTIMES
             .into_iter()
-            .find_map(|(name, file)| on_path(file).map(|path| Self { name, path }))
+            .filter_map(|(name, file)| locate(file).map(|path| Self { name, path }))
+            .collect()
     }
 
     /// yt-dlp's `RUNTIME[:PATH]`. The path is always given: the runtime was resolved here,
@@ -182,8 +221,8 @@ impl CookieJar {
         // The system temp directory is per-user on Windows, and `tempfile` creates with
         // `0600` on Unix, so the file is never readable by another account.
         let mut file = tempfile::Builder::new()
-            .prefix("vortex-cookies-")
-            .suffix(".txt")
+            .prefix(JAR_PREFIX)
+            .suffix(JAR_SUFFIX)
             .tempfile()
             .map_err(|e| tracing::warn!("no cookie jar for the extractor: {e}"))
             .ok()?;
@@ -257,6 +296,52 @@ fn render(header: &str, url: &str) -> Option<String> {
     (written > 0).then_some(out)
 }
 
+/// Deletes cookie jars left behind by extractions that did not exit cleanly.
+///
+/// [`CookieJar`] deletes its own file on drop, which covers every path through [`extract`]
+/// — but not a killed child, and not a daemon terminated mid-extraction. What survives
+/// those is a plaintext file of the user's session for as long as the machine lives, in a
+/// directory chosen for being easy to write rather than for being private. A jar holds
+/// `SID` and `__Secure-3PSID`; those two are the whole account, so this is worth a pass.
+///
+/// Called once by the daemon that owns the endpoint, at startup. Not on a timer: with
+/// [`EXTRACTION_TIMEOUT`] in place a jar only outlives its extraction when something
+/// killed the process, and a process that has been killed is not running a timer.
+pub fn sweep_cookie_jars() {
+    let removed = sweep(&std::env::temp_dir(), STALE_JAR);
+    if removed > 0 {
+        tracing::info!(removed, "swept cookie jars left behind by earlier extractions");
+    }
+}
+
+/// [`sweep_cookie_jars`] against a given directory and age, so the rule can be asserted on
+/// without waiting an hour.
+///
+/// Errors are dropped rather than logged. On Unix the temp directory is shared, so a jar
+/// belonging to another user is a delete that is *supposed* to fail; on Windows a jar an
+/// extractor still holds open is another. Both are the sweep working, not failing.
+fn sweep(dir: &Path, older_than: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(JAR_PREFIX) || !name.ends_with(JAR_SUFFIX) {
+            continue;
+        }
+        let abandoned = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|written| written.elapsed().is_ok_and(|age| age >= older_than));
+        if abandoned && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// What an extraction found.
 ///
 /// The two are not variations on one answer, they are different jobs. A ladder of finished
@@ -288,11 +373,12 @@ pub async fn extract(
     // one line that explained a whole class of failure — "no supported JavaScript runtime
     // could be found" — behind an error message about signing in. Nothing reads stdout for
     // anything but the JSON, so the cost of keeping them is a debug line.
-    match JsRuntime::find() {
-        Some(runtime) => {
-            command.arg("--js-runtimes").arg(runtime.argument());
-        }
-        None => tracing::debug!("no JavaScript runtime for the extractor to borrow"),
+    let runtimes = JsRuntime::find_all();
+    if runtimes.is_empty() {
+        tracing::debug!("no JavaScript runtime for the extractor to borrow");
+    }
+    for runtime in &runtimes {
+        command.arg("--js-runtimes").arg(runtime.argument());
     }
     for (name, value) in &envelope.headers {
         if FORWARDED.iter().any(|f| name.eq_ignore_ascii_case(f)) {
@@ -321,10 +407,23 @@ pub async fn extract(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let output = crate::child::windowless(&mut command)
-        .output()
-        .await
-        .map_err(|e| format!("yt-dlp would not start: {e}"))?;
+    // Dropping this future kills the child, which is what `kill_on_drop` above is for. It
+    // reaches the process we spawned and no further: yt-dlp's onefile bootloader re-execs
+    // itself, and that grandchild outlives the kill. `sweep_cookie_jars` is what eventually
+    // clears the jar such a grandchild is still holding.
+    let output = tokio::time::timeout(
+        EXTRACTION_TIMEOUT,
+        crate::child::windowless(&mut command).output(),
+    )
+    .await
+    .map_err(|_| {
+        tracing::warn!(url, seconds = EXTRACTION_TIMEOUT.as_secs(), "extraction timed out");
+        format!(
+            "Vortex waited {}s for that page's extractor and gave up.",
+            EXTRACTION_TIMEOUT.as_secs()
+        )
+    })?
+    .map_err(|e| format!("yt-dlp would not start: {e}"))?;
     let carried = jar.as_ref().map_or(0, |jar| jar.count);
     drop(jar);
 
@@ -799,6 +898,67 @@ mod tests {
             path: PathBuf::from("/usr/bin/node"),
         };
         assert_eq!(runtime.argument(), "node:/usr/bin/node");
+    }
+
+    #[test]
+    fn every_runtime_found_is_offered_and_not_just_the_first() {
+        // The whole set goes to yt-dlp, which applies its own priority and its own
+        // availability check. So a machine holding both gets V8 without this having to
+        // rank them, and a Node that turns out to be broken falls back to the bundled
+        // QuickJS rather than taking the extraction down with it.
+        let found = JsRuntime::located(|file| match file {
+            "node" => Some(PathBuf::from("/usr/bin/node")),
+            "qjs" => Some(PathBuf::from("/opt/vortex/qjs")),
+            _ => None,
+        });
+        let offered: Vec<_> = found.iter().map(JsRuntime::argument).collect();
+        assert_eq!(offered, ["node:/usr/bin/node", "quickjs:/opt/vortex/qjs"]);
+
+        // A bundled QuickJS beside the daemon must not be the whole answer on a machine
+        // that also has a JIT: that shadowing is the bug this test exists for.
+        let bundled = |file: &str| (file == "qjs").then(|| PathBuf::from("/opt/vortex/qjs"));
+        assert_eq!(JsRuntime::located(bundled).len(), 1, "quickjs alone is still an answer");
+
+        assert!(JsRuntime::located(|_| None).is_empty(), "no runtime is not a panic");
+    }
+
+    #[test]
+    fn a_sweep_takes_abandoned_jars_and_leaves_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "vortex-cookies-aaaaaa.txt",
+            "vortex-cookies-bbbbbb.txt",
+            // Right prefix, wrong suffix. Both halves of the name have to match, or a
+            // sweep widened by a later rename starts deleting a stranger's files.
+            "vortex-cookies-cccccc.log",
+            "holiday-photos.txt",
+        ] {
+            std::fs::write(dir.path().join(name), "x").unwrap();
+        }
+
+        // Young enough to belong to an extraction still running: left alone.
+        assert_eq!(sweep(dir.path(), Duration::from_secs(3600)), 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+
+        assert_eq!(sweep(dir.path(), Duration::ZERO), 2);
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left.contains(&"vortex-cookies-cccccc.log".to_owned()), "{left:?}");
+        assert!(left.contains(&"holiday-photos.txt".to_owned()), "{left:?}");
+    }
+
+    #[test]
+    fn the_jar_a_write_leaves_is_a_jar_a_sweep_would_find() {
+        // The writer and the sweeper agree on the name through two constants and nothing
+        // else. If they ever drift, the leak this sweep exists for comes back silently.
+        let jar = CookieJar::write("SID=abc", "https://example.com/x").unwrap();
+        let name = jar.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(JAR_PREFIX), "{name}");
+        assert!(name.ends_with(JAR_SUFFIX), "{name}");
     }
 
     #[test]

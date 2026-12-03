@@ -54,6 +54,11 @@ pub async fn run_until(
     // be.
     if config.os_integration {
         integrate(&config.data_dir);
+        // Behind the same gate, in the flag's own words: this writes outside the data
+        // directory. The temp directory is shared, so a test or an `--ephemeral` run
+        // deciding a jar is abandoned would be deleting the files of whichever daemon the
+        // developer is actually using (04 §yt-dlp).
+        vortex_media::ytdlp::sweep_cookie_jars();
     }
 
     let (tx, rx) = mpsc::channel(1024);
