@@ -53,6 +53,8 @@ export function requestRemove(job: Job): void {
 export const decide = (job: JobId, resolution: Resolution) =>
   send({ cmd: "decide", job, resolution });
 export const retryMux = (job: JobId) => send({ cmd: "retryMux", job });
+/** Runs a finished or failed row again, in place. The daemon never overwrites a file. */
+export const redownload = (job: JobId) => send({ cmd: "redownload", job });
 export const clearCompleted = () => send({ cmd: "clearCompleted" });
 export const probe = (url: string) =>
   send({ cmd: "probe", envelope: envelope(url) });

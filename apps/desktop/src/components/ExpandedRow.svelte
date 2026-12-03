@@ -69,6 +69,16 @@
    */
   const saved = $derived(view.state.kind === "completed");
   /**
+   * The way back for a row that is over: the file was deleted, moved, or is wanted twice;
+   * or the transfer failed and the cause may have passed. Same row, no new sheet — the
+   * daemon still holds the request that made it. A completed job fetches from scratch and
+   * takes ` (2)` if the old file is still there; a failed one carries on from its partial,
+   * which is why the two read differently.
+   */
+  const again = $derived(
+    view.state.kind === "completed" ? "Download again" : view.state.kind === "failed" ? "Try again" : null,
+  );
+  /**
    * Whether this job is over for good, which is what decides if the map is drawn at all.
    *
    * The map is a picture of work in progress — which connections are live, which one is
@@ -226,6 +236,9 @@
 
   <div class="row-actions">
     <span class="path meta selectable" title={view.destPath}>{view.destPath}</span>
+    {#if again}
+      <button class="button" onclick={() => act.redownload(job.id)}>{again}</button>
+    {/if}
     {#if saved}
       <button class="button" onclick={() => act.open(view.destPath)}>Open</button>
       <button class="button" onclick={() => act.reveal(view.destPath)}>

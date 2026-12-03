@@ -563,6 +563,67 @@ async fn clearing_completed_downloads_leaves_the_failed_ones_alone() {
     daemon.stop().await;
 }
 
+#[tokio::test]
+async fn a_finished_download_can_be_fetched_again_after_the_file_is_deleted() {
+    let server = hostile_server::spawn(SIZE, Behaviour::default()).await;
+    let root = tempfile::tempdir().unwrap();
+    let downloads = root.path().join("downloads");
+    let daemon = Daemon::start(&root.path().join("data"), &downloads).await;
+    let mut client = daemon.client().await;
+
+    let job = client
+        .submit(JobSpec::file(envelope(server.url(), "again.bin")))
+        .await;
+    let (path, _) = completed(client.expect(finished(job)).await);
+    std::fs::remove_file(&path).unwrap();
+
+    client.send(Command::Redownload { job }).await;
+    let (again, bytes) = completed(client.expect(finished(job)).await);
+    assert_eq!(again, path, "the same row came back under a different name");
+    assert_eq!(bytes, SIZE);
+    assert_eq!(
+        hostile_server::sha256_hex(&std::fs::read(&again).unwrap()),
+        server.sha256
+    );
+
+    // With the first copy still there, a second one sits beside it rather than over it.
+    client.send(Command::Redownload { job }).await;
+    let (third, _) = completed(client.expect(finished(job)).await);
+    assert_ne!(third, path, "downloading again overwrote the file on disk");
+    assert!(std::path::Path::new(&path).exists());
+    assert!(std::path::Path::new(&third).exists());
+
+    client.send(Command::List).await;
+    let jobs = client
+        .expect(|event| match event {
+            Event::Jobs { jobs } => Some(jobs.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(jobs.len(), 1, "downloading again added a row instead of reusing it");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_download_can_be_tried_again() {
+    let server = hostile_server::spawn(SIZE, Behaviour::default()).await;
+    let root = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(&root.path().join("data"), &root.path().join("downloads")).await;
+    let mut client = daemon.client().await;
+
+    let url = format!("http://{}/missing", server.addr);
+    let job = client.submit(JobSpec::file(envelope(url, "gone.bin"))).await;
+    assert!(matches!(client.expect(finished(job)).await, Outcome::Failed { .. }));
+
+    client.send(Command::Redownload { job }).await;
+    client
+        .wait_for_state(job, |state| *state == JobState::Queued || state.is_active())
+        .await;
+    // Still missing, so it fails again — the point is that it ran.
+    assert!(matches!(client.expect(finished(job)).await, Outcome::Failed { .. }));
+    daemon.stop().await;
+}
+
 /// Nothing in the app will ever offer an orphaned partial, so nothing but startup will
 /// ever free one. A stream's segments are the expensive case: a directory of `.ts` files
 /// with no sidecar to describe it, invisible to the list and unbounded in size.

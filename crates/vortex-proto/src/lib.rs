@@ -649,6 +649,11 @@ pub enum Command {
     Reprioritize { job: JobId, priority: Priority },
     Decide { job: JobId, resolution: Resolution },
     RetryMux { job: JobId },
+    /// Runs a finished row again, in place. A completed job fetches the file afresh — the
+    /// copy on disk may be gone, or wanted twice, and the engine takes ` (2)` rather than
+    /// overwrite one that is still there. A failed job picks up from the `.vxpart` it
+    /// kept. Anything not over is left alone: it has Pause and Resume for that.
+    Redownload { job: JobId },
     /// "What is this URL?" — drives the New Download sheet.
     Probe { envelope: RequestEnvelope },
     /// "What streams are here?" — drives the page overlay.

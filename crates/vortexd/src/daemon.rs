@@ -286,6 +286,7 @@ impl Daemon {
                 }
             }
             Command::Decide { job, resolution } => self.decide(job, resolution),
+            Command::Redownload { job } => self.redownload(job),
             Command::RetryMux { job } => {
                 // The segments are still in the work directory, so retrying the mux is a
                 // resume: the run skips straight past the download and back to ffmpeg.
@@ -469,6 +470,38 @@ impl Daemon {
         job.intent = Intent::Run;
         job.attempts = 0;
         job.retry_at = None;
+        self.set_state(id, JobState::Queued);
+        self.pump();
+    }
+
+    /// Puts a finished row back in the queue (see [`Command::Redownload`]).
+    ///
+    /// A completed row starts from nothing: its counters describe a transfer that is over,
+    /// and a row that read `23.5 MB · took 1s` while fetching again would be describing the
+    /// wrong run. The path is not reserved here — the engine picks the name when it starts,
+    /// and takes a free one if the old file is still sitting there. A failed row keeps its
+    /// bytes, because they are on disk in the `.vxpart` and the next run starts from them.
+    fn redownload(&mut self, id: JobId) {
+        let Some(job) = self.jobs.get_mut(&id) else { return };
+        if job.is_running() || !job.view.state.is_terminal() {
+            return;
+        }
+        if job.view.state == JobState::Completed {
+            job.view.completed = 0;
+            job.view.total = job.spec.envelope.content_length;
+            job.view.verified = None;
+            job.view.retries = Default::default();
+            job.view.protocol = None;
+            job.view.addresses = 0;
+            job.view.created_at = jobs::now_secs();
+            job.latest = ProgressFrame::default();
+        }
+        job.view.finished_at = None;
+        job.intent = Intent::Run;
+        job.attempts = 0;
+        job.retry_at = None;
+        let view = job.view.clone();
+        self.broadcast(Event::JobAdded { job: view });
         self.set_state(id, JobState::Queued);
         self.pump();
     }
